@@ -49,9 +49,9 @@ init(autoreset=True)
 # ══════════════════════════════════════════════════════════════
 # SHARED CONFIG
 # ══════════════════════════════════════════════════════════════
-WEBHOOK_URL       = "WEBHOOK-URL"
-INSTAGRAM_SESSION = "INSTAGRAM-SESSIONID"
-DISCORD_TOKEN     = "DISCORD-TOKEN"
+WEBHOOK_URL       = "-"
+INSTAGRAM_SESSION = "-"
+DISCORD_TOKEN     = "-"
 PROXY_FILE        = "proxies.txt"
 
 IG_USER_FILE = "users.txt";        IG_SAVE_FILE = "available_ig.txt"
@@ -490,383 +490,544 @@ def run_generator(mode_char):
     ask("Press Enter to return...")
 
 # ══════════════════════════════════════════════════════════════
-# MODULE 2 — INSTAGRAM CHECKER (async)
+# MODULE 2 — INSTAGRAM CHECKER
 # ══════════════════════════════════════════════════════════════
-_IG_HDR={
-    "User-Agent":   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "X-IG-App-ID":  "936619743392459",
-    "X-CSRFToken":  "missing",
-    "Content-Type": "application/x-www-form-urlencoded",
-    "Accept":       "*/*",
-    "Origin":       "https://www.instagram.com",
-    "Referer":      "https://www.instagram.com/",
-}
+# Endpoint: i.instagram.com/api/v1/users/check_username/
+# Requires: sessionid cookie (no false positives, binary response)
+# Response: {"available": true/false, "username": "..."}
+# ══════════════════════════════════════════════════════════════
 
-_IG_UNAUTHED_HDR={
-    "User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept":          "application/json, text/javascript, */*; q=0.01",
-    "Accept-Language": "en-US,en;q=0.9",
-    "X-IG-App-ID":     "936619743392459",
-    "X-Requested-With":"XMLHttpRequest",
-    "Referer":         "https://www.instagram.com/",
-    "Origin":          "https://www.instagram.com",
-}
+_IG_DEAD = threading.Event()   # set when session is confirmed dead
+
+def _ig_headers(sid, csrftoken="missing"):
+    """Build mobile API headers. Uses Android app ID for stable auth."""
+    return {
+        "User-Agent":            "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)",
+        "Accept":                "*/*",
+        "Accept-Language":       "en-US",
+        "Accept-Encoding":       "gzip, deflate",
+        "Content-Type":          "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-IG-App-ID":           "936619743392459",
+        "X-IG-Capabilities":     "3brTvw==",
+        "X-IG-Connection-Type":  "WIFI",
+        "X-IG-Connection-Speed": f"{random.randint(1000,9000)}kbps",
+        "X-IG-Bandwidth-Speed-KBPS":   str(random.randint(5000,20000)),
+        "X-IG-Bandwidth-TotalBytes-B": str(random.randint(500000,5000000)),
+        "X-CSRFToken":           csrftoken,
+        "Cookie":                f"sessionid={sid}; csrftoken={csrftoken};",
+    }
 
 async def _ig_one(session, user, sem, sid, pd):
+    if _IG_DEAD.is_set():
+        return user, "SESSION_DEAD"
     async with sem:
-        await asyncio.sleep(random.uniform(1.5,3.0))
-        kw_base={"impersonate":"chrome124","timeout":12}
-        if pd: kw_base["proxies"]=pd
-
-        # ── Method A: authed check_username API (requires sessionid) ──
-        if sid:
-            hdrs={**_IG_HDR,"Cookie":f"sessionid={sid};"}
-            try:
-                r=await session.post(
-                    "https://www.instagram.com/api/v1/users/check_username/",
-                    headers=hdrs,data={"username":user},**kw_base)
-                if r.status_code==200:
-                    return user,("AVAILABLE" if r.json().get("available") else "TAKEN")
-                if r.status_code==429: return user,"RATE_LIMIT"
-                if r.status_code in(400,403): return user,"BANNED"
-                # Fall through to unauthed on unexpected status
-            except Exception as e:
-                if "timeout" in str(e).lower(): return user,"TIMEOUT"
-
-        # ── Method B: unauthed web_info endpoint (no sessionid) ──
-        # Returns 200+json if account exists, 404 if not
+        await asyncio.sleep(random.uniform(0.5, 1.5))
+        kw = {"timeout": 15}
+        if pd: kw["proxies"] = pd
+        csrf = "".join(random.choices(string.ascii_letters + string.digits, k=32))
+        hdrs = _ig_headers(sid, csrf)
         try:
-            r=await session.get(
-                f"https://www.instagram.com/api/v1/users/web_profile_info/?username={user}",
-                headers=_IG_UNAUTHED_HDR,**kw_base)
-            if r.status_code==200:
-                data=r.json()
-                u_data=data.get("data",{}).get("user")
-                if u_data is None: return user,"AVAILABLE"
-                return user,"TAKEN"
-            if r.status_code==404: return user,"AVAILABLE"
-            if r.status_code==429: return user,"RATE_LIMIT"
-            if r.status_code==401:
-                # 401 on this endpoint means the user EXISTS but requires login to see
-                return user,"TAKEN"
-            return user,f"HTTP_{r.status_code}"
+            r = await session.post(
+                "https://i.instagram.com/api/v1/users/check_username/",
+                headers=hdrs,
+                data={"username": user},
+                impersonate="chrome124",
+                **kw,
+            )
+            if r.status_code == 200:
+                body = r.json()
+                avail = body.get("available")
+                if avail is True:  return user, "AVAILABLE"
+                if avail is False: return user, "TAKEN"
+                # Unexpected shape — log and treat as error
+                return user, f"PARSE_ERR"
+            if r.status_code == 400:
+                # 400 with "username" error key = taken or format invalid
+                try:
+                    errs = r.json().get("errors", {})
+                    if "username" in errs:
+                        msgs = str(errs["username"]).lower()
+                        if "taken" in msgs or "unavailable" in msgs:
+                            return user, "TAKEN"
+                        return user, "INVALID"
+                except: pass
+                return user, "TAKEN"  # safe default on 400
+            if r.status_code == 429:
+                return user, "RATE_LIMIT"
+            if r.status_code in (401, 403):
+                _IG_DEAD.set()
+                return user, "SESSION_DEAD"
+            return user, f"HTTP_{r.status_code}"
         except Exception as e:
-            return user,("TIMEOUT" if "timeout" in str(e).lower() else "CONN_ERR")
+            s = str(e).lower()
+            if "timeout"  in s: return user, "TIMEOUT"
+            if "proxy"    in s: return user, "PROXY_ERR"
+            return user, "CONN_ERR"
 
-async def _ig_run(users,sid,rotator,mode,conc,sfile):
-    sem=asyncio.Semaphore(conc)
-    stats={"checked":0,"available":0,"taken":0,"errors":0}
-    total=len(users); done=0
+async def _ig_run(users, sid, rotator, mode, conc, sfile):
+    _IG_DEAD.clear()
+    sem   = asyncio.Semaphore(conc)
+    stats = {"checked":0,"available":0,"taken":0,"errors":0}
+    total = len(users); done = 0
     async with AsyncSession() as session:
-        proxy_map={}
-        futures=[]
+        proxy_map = {}; futures = []
         for u in users:
-            px=rotator.pick(mode) if rotator else None
-            pd=rotator.as_dict(px) if rotator and px else None
-            fut=asyncio.ensure_future(_ig_one(session,u,sem,sid,pd))
-            proxy_map[fut]=px
-            futures.append(fut)
+            px = rotator.pick(mode) if rotator else None
+            pd = rotator.as_dict(px) if rotator and px else None
+            fut = asyncio.ensure_future(_ig_one(session, u, sem, sid, pd))
+            proxy_map[fut] = px; futures.append(fut)
         for fut in asyncio.as_completed(futures):
-            done+=1
-            px=proxy_map.get(fut)
+            done += 1
+            px = proxy_map.get(fut)
             try:
-                user,status=await fut
+                user, status = await fut
             except Exception:
-                stats["errors"]+=1; continue
-            stats["checked"]+=1
-            print_result(done,total,user,status)
+                stats["errors"] += 1; continue
+            stats["checked"] += 1
+            print_result(done, total, user, status)
             if rotator and px:
-                (rotator.fail if status in("RATE_LIMIT","TIMEOUT","CONN_ERR","BANNED") else rotator.ok)(px)
-            if status=="AVAILABLE":
-                with open(sfile,"a") as f: f.write(user+"\n")
-                send_webhook("Instagram",user); stats["available"]+=1
-            elif status=="TAKEN": stats["taken"]+=1
-            else: stats["errors"]+=1
+                bad = status in ("RATE_LIMIT","TIMEOUT","CONN_ERR","PROXY_ERR","SESSION_DEAD")
+                (rotator.fail if bad else rotator.ok)(px)
+            if status == "AVAILABLE":
+                with open(sfile, "a") as f: f.write(user + "\n")
+                send_webhook("Instagram", user); stats["available"] += 1
+            elif status == "TAKEN":   stats["taken"]  += 1
+            elif status == "SESSION_DEAD":
+                stats["errors"] += 1
+                print(f"\n{Fore.RED}    [!] session dead — halting Instagram checker")
+                for pending in futures:
+                    if not pending.done(): pending.cancel()
+                break
+            else: stats["errors"] += 1
     return stats
 
 def run_instagram_checker():
     if not CFFI_OK:
-        print(f"{Fore.RED}    [!] curl_cffi required.  pip install curl_cffi"); ask("Press Enter..."); return
-    clear(); banner(); section("INSTAGRAM USERNAME CHECKER")
-    print(f"{Fore.WHITE}    Supports two modes:")
-    print(f"{Fore.CYAN}      · Unauthed  — uses public web_profile_info endpoint (no login needed)")
-    print(f"{Fore.CYAN}      · Authed    — uses check_username API (sessionid required, more accurate)\n")
-    ufile=ask(f"Usernames file  (default: {IG_USER_FILE}): ").strip() or IG_USER_FILE
-    sfile=ask(f"Save results to (default: {IG_SAVE_FILE}): ").strip() or IG_SAVE_FILE
-    sid=INSTAGRAM_SESSION
-    _sid_is_placeholder = (not sid or sid=="YOUR_INSTAGRAM_SESSION_ID_HERE")
-    if _sid_is_placeholder:
-        print(f"{Fore.CYAN}    Optional: paste your Instagram sessionid for best accuracy.")
-        print(f"{Fore.CYAN}    (Browser DevTools → Application → Cookies → sessionid)")
-        inp=ask("sessionid (or Enter to skip — uses unauthed mode): ").strip()
-        sid=inp if inp else None
+        print(f"{Fore.RED}    [!] curl_cffi required.  pip install curl_cffi")
+        ask("Press Enter..."); return
+    clear(); banner(); section("INSTAGRAM CHECKER")
+
+    ufile = ask(f"Usernames file  [{IG_USER_FILE}]: ").strip() or IG_USER_FILE
+    sfile = ask(f"Save results to [{IG_SAVE_FILE}]: ").strip() or IG_SAVE_FILE
+
+    sid = INSTAGRAM_SESSION
+    _placeholder = not sid or sid == "YOUR_INSTAGRAM_SESSION_ID_HERE"
+    if _placeholder:
+        print(f"\n{Fore.YELLOW}    sessionid required for accurate checking.")
+        print(f"{Fore.MAGENTA + Style.DIM}    DevTools → Application → Cookies → instagram.com → sessionid")
+        inp = ask("sessionid: ").strip()
+        if not inp:
+            print(f"{Fore.RED}    [!] no sessionid — cannot check accurately. aborting.")
+            ask("Press Enter..."); return
+        sid = inp
     else:
-        print(f"{Fore.GREEN}    [v] sessionid detected in config.")
-        use_it=ask("Use saved sessionid? (y/n) [default y]: ").strip().lower()
-        if use_it=="n": sid=None
-    users=load_userfile(ufile)
+        print(f"\n{Fore.GREEN}    [v] sessionid loaded from config")
+        if ask("Use saved sessionid? (y/n): ").strip().lower() == "n":
+            inp = ask("sessionid: ").strip()
+            sid = inp if inp else sid
+
+    users = load_userfile(ufile)
     if not users: ask("Press Enter..."); return
-    mode_label="authed" if sid else "unauthed (public profile)"
-    print(f"{Fore.CYAN}    Mode: {mode_label}")
-    if not sid:
-        print(f"{Fore.YELLOW}    Note: unauthed mode may be less accurate for private/deactivated accounts.")
-    try: conc=int(ask("Concurrent checks (default 3, keep low!): ").strip() or "3")
-    except: conc=3
-    rotator,mode=setup_proxies("Instagram")
-    print(f"\n{Fore.CYAN}    [*] Checking {len(users)} usernames async ×{conc}...\n")
-    start=time.time()
-    try: stats=asyncio.run(_ig_run(users,sid,rotator,mode,conc,sfile))
-    except KeyboardInterrupt: print(f"\n{Fore.YELLOW}    [!] Stopped."); stats={}
-    print_final(stats,time.time()-start,rotator)
+
+    try: conc = int(ask("Concurrent checks [5]: ").strip() or "5")
+    except: conc = 5
+
+    rotator, mode = setup_proxies("Instagram")
+    print(f"\n{Fore.CYAN}    checking {len(users)} usernames  ×{conc}\n")
+    start = time.time()
+    try:
+        stats = asyncio.run(_ig_run(users, sid, rotator, mode, conc, sfile))
+    except KeyboardInterrupt:
+        print(f"\n{Fore.YELLOW}    [!] stopped.")
+        stats = {}
+    print_final(stats, time.time() - start, rotator)
     ask("\nPress Enter to return...")
 
 # ══════════════════════════════════════════════════════════════
-# MODULE 3 — TIKTOK CHECKER (fixed async)
+# MODULE 3 — TIKTOK CHECKER
 # ══════════════════════════════════════════════════════════════
-_TT_HDR={
-    "User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+# Primary:  GET /api/user/detail/?uniqueId=USER  (internal JSON API)
+#           statusCode=0 + user object = TAKEN
+#           statusCode=10202 or empty user = AVAILABLE
+# Fallback: HEAD /@USER  — 404=available, 200=taken
+# ══════════════════════════════════════════════════════════════
+
+_TT_WEB_HDR = {
+    "User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "Accept":          "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
-    "Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Sec-Fetch-Mode":  "navigate",
-    "Sec-Fetch-Dest":  "document",
+    "Accept-Encoding": "gzip, deflate, br",
     "Referer":         "https://www.tiktok.com/",
+    "Sec-Fetch-Dest":  "empty",
+    "Sec-Fetch-Mode":  "cors",
+    "Sec-Fetch-Site":  "same-origin",
 }
 
-def _tt_parse(code,html,user):
-    exists=[
-        f'"uniqueId":"{user.lower()}"' in html.lower(),
-        '"followerCount"' in html and f"@{user}" in html,
-        '"webapp.user-post"' in html,
-        "webapp-user-title" in html,
-    ]
-    gone=[
-        "couldn't find this account" in html.lower(),
-        '"statusCode":10202' in html,
-        "page not found" in html.lower(),
-        code==404,
-    ]
-    if any(exists): return "TAKEN"
-    if any(gone):   return "AVAILABLE"
-    # 200 with no user signals → account doesn't exist
-    if code==200:   return "AVAILABLE"
-    return f"HTTP_{code}"
+_TT_PAGE_HDR = {
+    "User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Sec-Fetch-Mode":  "navigate",
+    "Sec-Fetch-Dest":  "document",
+}
 
-_tt_stop=threading.Event()
+_tt_stop = threading.Event()
 
-async def _tt_one(session,user,sem,pd):
+async def _tt_one(session, user, sem, pd):
+    if _tt_stop.is_set():
+        return user, "STOPPED"
     async with sem:
-        await asyncio.sleep(random.uniform(0.5,1.5))
-        kw={"headers":_TT_HDR,"impersonate":"chrome124","timeout":15,"allow_redirects":True}
-        if pd: kw["proxies"]=pd
-        try:
-            r=await session.get(f"https://www.tiktok.com/@{user}",**kw)
-            return user,_tt_parse(r.status_code,r.text,user)
-        except Exception as e:
-            return user,("TIMEOUT" if "timeout" in str(e).lower() else "CONN_ERR")
+        await asyncio.sleep(random.uniform(0.3, 1.0))
+        kw = {"timeout": 15}
+        if pd: kw["proxies"] = pd
 
-async def _tt_run(users,rotator,mode,conc,sfile):
-    sem=asyncio.Semaphore(conc)
-    stats={"checked":0,"available":0,"taken":0,"errors":0}
-    total=len(users); done=0
+        # ── Primary: internal user detail API ──────────────────────────
+        # TikTok's own web player calls this endpoint; returns clean JSON.
+        try:
+            params = {
+                "uniqueId": user,
+                "msToken":  "",
+                "aid":      "1988",
+            }
+            r = await session.get(
+                "https://www.tiktok.com/api/user/detail/",
+                headers=_TT_WEB_HDR,
+                params=params,
+                impersonate="chrome124",
+                **kw,
+            )
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                    sc   = data.get("statusCode", -1)
+                    user_obj = data.get("userInfo", {}).get("user", {})
+                    if sc == 0 and user_obj.get("uniqueId"):
+                        return user, "TAKEN"
+                    if sc in (10202, 10221):   # user not found / deactivated
+                        return user, "AVAILABLE"
+                    if sc == 0 and not user_obj:
+                        return user, "AVAILABLE"
+                    # Non-zero unknown code — fall through
+                except: pass
+            if r.status_code == 429:
+                return user, "RATE_LIMIT"
+        except Exception as e:
+            s = str(e).lower()
+            if "timeout" in s: return user, "TIMEOUT"
+            if "proxy"   in s: return user, "PROXY_ERR"
+            # connection error — fall through to page check
+
+        # ── Fallback: profile page HEAD request ────────────────────────
+        try:
+            r2 = await session.head(
+                f"https://www.tiktok.com/@{user}",
+                headers=_TT_PAGE_HDR,
+                impersonate="chrome124",
+                allow_redirects=True,
+                **kw,
+            )
+            if r2.status_code == 404:
+                return user, "AVAILABLE"
+            if r2.status_code == 200:
+                return user, "TAKEN"
+            if r2.status_code == 429:
+                return user, "RATE_LIMIT"
+            return user, f"HTTP_{r2.status_code}"
+        except Exception as e:
+            s = str(e).lower()
+            if "timeout" in s: return user, "TIMEOUT"
+            if "proxy"   in s: return user, "PROXY_ERR"
+            return user, "CONN_ERR"
+
+async def _tt_run(users, rotator, mode, conc, sfile):
+    sem   = asyncio.Semaphore(conc)
+    stats = {"checked":0,"available":0,"taken":0,"errors":0}
+    total = len(users); done = 0
     async with AsyncSession() as session:
-        proxy_map={}; futures=[]
+        proxy_map = {}; futures = []
         for u in users:
             if _tt_stop.is_set(): break
-            px=rotator.pick(mode) if rotator else None
-            pd=rotator.as_dict(px) if rotator and px else None
-            fut=asyncio.ensure_future(_tt_one(session,u,sem,pd))
-            proxy_map[fut]=px; futures.append(fut)
+            px = rotator.pick(mode) if rotator else None
+            pd = rotator.as_dict(px) if rotator and px else None
+            fut = asyncio.ensure_future(_tt_one(session, u, sem, pd))
+            proxy_map[fut] = px; futures.append(fut)
         for fut in asyncio.as_completed(futures):
             if _tt_stop.is_set(): fut.cancel(); continue
-            done+=1
-            px=proxy_map.get(fut)
+            done += 1
+            px = proxy_map.get(fut)
             try:
-                user,status=await fut
+                user, status = await fut
             except Exception:
-                stats["errors"]+=1; continue
-            stats["checked"]+=1
-            print_result(done,total,user,status)
+                stats["errors"] += 1; continue
+            stats["checked"] += 1
+            print_result(done, total, user, status)
             if rotator and px:
-                (rotator.fail if status in("TIMEOUT","CONN_ERR") else rotator.ok)(px)
-            if status=="AVAILABLE":
-                with open(sfile,"a") as f: f.write(user+"\n")
-                send_webhook("TikTok",user); stats["available"]+=1
-            elif status=="TAKEN": stats["taken"]+=1
-            else: stats["errors"]+=1
+                bad = status in ("RATE_LIMIT","TIMEOUT","CONN_ERR","PROXY_ERR")
+                (rotator.fail if bad else rotator.ok)(px)
+            if status == "AVAILABLE":
+                with open(sfile, "a") as f: f.write(user + "\n")
+                send_webhook("TikTok", user); stats["available"] += 1
+            elif status == "TAKEN":  stats["taken"]  += 1
+            else:                    stats["errors"]  += 1
     return stats
 
 def run_tiktok_checker():
     if not CFFI_OK:
-        print(f"{Fore.RED}    [!] curl_cffi required.  pip install curl_cffi"); ask("Press Enter..."); return
-    clear(); banner(); section("TIKTOK USERNAME CHECKER")
-    ufile=ask(f"Usernames file  (default: {TT_USER_FILE}): ").strip() or TT_USER_FILE
-    sfile=ask(f"Save results to (default: {TT_SAVE_FILE}): ").strip() or TT_SAVE_FILE
-    users=load_userfile(ufile)
+        print(f"{Fore.RED}    [!] curl_cffi required.  pip install curl_cffi")
+        ask("Press Enter..."); return
+    clear(); banner(); section("TIKTOK CHECKER")
+
+    ufile = ask(f"Usernames file  [{TT_USER_FILE}]: ").strip() or TT_USER_FILE
+    sfile = ask(f"Save results to [{TT_SAVE_FILE}]: ").strip() or TT_SAVE_FILE
+    users = load_userfile(ufile)
     if not users: ask("Press Enter..."); return
-    try: conc=int(ask("Concurrent checks (default 5): ").strip() or "5")
-    except: conc=5
-    rotator,mode=setup_proxies("TikTok")
-    print(f"\n{Fore.CYAN}    [*] Checking {len(users)} usernames on TikTok ×{conc}...\n")
+
+    try: conc = int(ask("Concurrent checks [8]: ").strip() or "8")
+    except: conc = 8
+
+    rotator, mode = setup_proxies("TikTok")
+    print(f"\n{Fore.CYAN}    checking {len(users)} usernames  ×{conc}\n")
     _tt_stop.clear()
-    start=time.time()
-    try: stats=asyncio.run(_tt_run(users,rotator,mode,conc,sfile))
-    except KeyboardInterrupt: _tt_stop.set(); print(f"\n{Fore.YELLOW}    [!] Stopped."); stats={}
-    print_final(stats,time.time()-start,rotator)
+    start = time.time()
+    try:
+        stats = asyncio.run(_tt_run(users, rotator, mode, conc, sfile))
+    except KeyboardInterrupt:
+        _tt_stop.set()
+        print(f"\n{Fore.YELLOW}    [!] stopped.")
+        stats = {}
+    print_final(stats, time.time() - start, rotator)
     ask("\nPress Enter to return...")
 
 # ══════════════════════════════════════════════════════════════
-# MODULE 4 — DISCORD USERNAME CHECKER
+# MODULE 4 — DISCORD CHECKER
 # ══════════════════════════════════════════════════════════════
-_DC_HDR={
+# WITH token:    POST /api/v9/users/@me/pomelo-attempt → {"taken": bool}
+# WITHOUT token: POST /api/v9/unique-username/username-attempt-unauthed-reg
+#                → {"taken": bool}  (same shape, no auth needed)
+# Fallback:      register probe — parse _errors array properly
+# ══════════════════════════════════════════════════════════════
+
+import base64 as _b64
+
+def _dc_superprops():
+    """Generate X-Super-Properties with current build number."""
+    import json as _json
+    props = {
+        "os": "Windows", "browser": "Chrome", "device": "",
+        "system_locale": "en-US",
+        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+        "browser_version": "125.0.0.0", "os_version": "10",
+        "release_channel": "stable", "client_build_number": 311810,
+    }
+    return _b64.b64encode(_json.dumps(props, separators=(",",":")).encode()).decode()
+
+_DC_BASE_HDR = {
     "Content-Type":       "application/json",
     "Accept":             "*/*",
     "Accept-Language":    "en-US,en;q=0.9",
     "Origin":             "https://discord.com",
     "Referer":            "https://discord.com/register",
-    "User-Agent":         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    # base64 encoded super-properties (stable Chrome/Windows fingerprint)
-    "X-Super-Properties": "eyJvcyI6IldpbmRvd3MiLCJicm93c2VyIjoiQ2hyb21lIiwiZGV2aWNlIjoiIiwic3lzdGVtX2xvY2FsZSI6ImVuLVVTIiwiYnJvd3Nlcl91c2VyX2FnZW50IjoiTW96aWxsYS81LjAgKFdpbmRvd3MgTlQgMTAuMDsgV2luNjQ7IHg2NCkgQXBwbGVXZWJLaXQvNTM3LjM2IChLSFRNTCwgbGlrZSBHZWNrbykgQ2hyb21lLzEyNC4wLjAuMCBTYWZhcmkvNTM3LjM2IiwiYnJvd3Nlcl92ZXJzaW9uIjoiMTI0LjAuMC4wIiwib3NfdmVyc2lvbiI6IjEwIiwicmVsZWFzZV9jaGFubmVsIjoic3RhYmxlIiwiY2xpZW50X2J1aWxkX251bWJlciI6MzAzMTY5fQ==",
+    "User-Agent":         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "X-Discord-Locale":   "en-US",
+    "X-Discord-Timezone": "America/New_York",
+    "X-Super-Properties": _dc_superprops(),
 }
 
-async def _dc_one(session,user,sem,pd,token):
+def _dc_parse_errors(body: dict) -> str:
+    """Walk Discord's nested _errors structure and return status string."""
+    errs = body.get("errors", {})
+    username_errs = errs.get("username", {})
+    msgs = []
+    # Discord wraps errors as {"_errors": [{"code":"...", "message":"..."}]}
+    if isinstance(username_errs, dict):
+        for v in username_errs.values():
+            if isinstance(v, list):
+                for item in v:
+                    if isinstance(item, dict):
+                        msgs.append(item.get("message","").lower())
+            elif isinstance(v, str):
+                msgs.append(v.lower())
+    elif isinstance(username_errs, list):
+        for item in username_errs:
+            if isinstance(item, dict): msgs.append(item.get("message","").lower())
+            elif isinstance(item, str): msgs.append(item.lower())
+
+    if any("taken" in m or "unavailable" in m or "already" in m for m in msgs):
+        return "TAKEN"
+    if msgs:
+        return "INVALID"   # username errors but not "taken"
+    # No username errors in the 400 — check what other errors exist
+    if "email" in errs and "username" not in errs:
+        return "AVAILABLE"  # only email errors = username itself was fine
+    if body.get("captcha_key"):
+        return "CAPTCHA"
+    return "UNKNOWN"
+
+_dc_stop = threading.Event()
+
+async def _dc_one(session, user, sem, pd, token):
+    if _dc_stop.is_set():
+        return user, "STOPPED"
     async with sem:
-        await asyncio.sleep(random.uniform(0.1,0.8))
-        # Each request builds its own kwargs so proxy is applied per-call
-        def _kw(extra_hdrs=None):
-            k={"impersonate":"chrome124","timeout":12}
-            if pd: k["proxies"]=pd
-            if extra_hdrs: k["headers"]={**_DC_HDR,**extra_hdrs}
-            else: k["headers"]=_DC_HDR
+        await asyncio.sleep(random.uniform(0.2, 0.8))
+        def _kw(extra=None):
+            h = dict(_DC_BASE_HDR)
+            if extra: h.update(extra)
+            k = {"headers": h, "impersonate": "chrome124", "timeout": 15}
+            if pd: k["proxies"] = pd
             return k
 
-        # ── Method A: unauthed pomelo endpoint (fastest, no token needed) ──
-        try:
-            r=await session.post(
-                "https://discord.com/api/v9/unique-username/username-attempt-unauthed-reg",
-                json={"username":user},**_kw())
-            if r.status_code==200:
-                data=r.json()
-                # Response has "taken": true/false
-                taken=data.get("taken",None)
-                if taken is not None:
-                    return user,("TAKEN" if taken else "AVAILABLE")
-            if r.status_code==429: return user,"RATE_LIMIT"
-        except Exception as e:
-            if "timeout" in str(e).lower(): return user,"TIMEOUT"
-        # fall through to next method
-
-        # ── Method B: token-authenticated pomelo check (most accurate) ──
-        if token and token!="YOUR_DISCORD_TOKEN_HERE":
+        # ── Method A: token pomelo (most accurate) ─────────────────────
+        if token:
             try:
-                r=await session.post(
+                r = await session.post(
                     "https://discord.com/api/v9/users/@me/pomelo-attempt",
-                    json={"username":user},**_kw({"Authorization":token}))
-                if r.status_code==200:
-                    return user,("TAKEN" if r.json().get("taken",False) else "AVAILABLE")
-                if r.status_code==429: return user,"RATE_LIMIT"
-            except: pass  # fall through
+                    json={"username": user},
+                    **_kw({"Authorization": token}),
+                )
+                if r.status_code == 200:
+                    taken = r.json().get("taken")
+                    if taken is True:  return user, "TAKEN"
+                    if taken is False: return user, "AVAILABLE"
+                if r.status_code == 401:
+                    token = None   # invalidate, fall through
+                if r.status_code == 429:
+                    return user, "RATE_LIMIT"
+            except Exception as e:
+                s = str(e).lower()
+                if "timeout" in s: return user, "TIMEOUT"
+                if "proxy"   in s: return user, "PROXY_ERR"
 
-        # ── Method C: register error payload (last resort) ──
+        # ── Method B: unauthed pomelo ──────────────────────────────────
         try:
-            payload={
-                "username":user,
-                "email":f"lk{random.randint(10000,99999)}@tmpmail.net",
-                "password":"Lk!23456789",
-                "date_of_birth":"1998-06-15",
-                "consent":True,
-            }
-            r=await session.post(
-                "https://discord.com/api/v9/auth/register",
-                json=payload,**_kw())
-            if r.status_code==400:
-                errs=r.json().get("errors",{})
-                if "username" in errs:
-                    msg=str(errs["username"]).lower()
-                    if "taken" in msg or "already" in msg: return user,"TAKEN"
-                    return user,"INVALID"
-                # No username error → name is acceptable
-                return user,"AVAILABLE"
-            if r.status_code==200:
-                # Successful registration attempt means name was free
-                return user,"AVAILABLE"
-            if r.status_code==429: return user,"RATE_LIMIT"
-            return user,f"HTTP_{r.status_code}"
+            r = await session.post(
+                "https://discord.com/api/v9/unique-username/username-attempt-unauthed-reg",
+                json={"username": user},
+                **_kw(),
+            )
+            if r.status_code == 200:
+                taken = r.json().get("taken")
+                if taken is True:  return user, "TAKEN"
+                if taken is False: return user, "AVAILABLE"
+            if r.status_code == 429:
+                return user, "RATE_LIMIT"
         except Exception as e:
-            return user,("TIMEOUT" if "timeout" in str(e).lower() else "CONN_ERR")
+            s = str(e).lower()
+            if "timeout" in s: return user, "TIMEOUT"
+            if "proxy"   in s: return user, "PROXY_ERR"
 
-_dc_stop=threading.Event()
+        # ── Method C: register probe — careful error parsing ───────────
+        try:
+            payload = {
+                "username":      user,
+                "email":         f"lk{''.join(random.choices(string.digits, k=9))}@proton.me",
+                "password":      "Lk!" + "".join(random.choices(string.ascii_letters + string.digits, k=14)),
+                "date_of_birth": f"{random.randint(1990,2000)}-{random.randint(1,12):02d}-{random.randint(1,28):02d}",
+                "consent":       True,
+            }
+            r = await session.post(
+                "https://discord.com/api/v9/auth/register",
+                json=payload,
+                **_kw(),
+            )
+            if r.status_code == 200:
+                # Successfully registered — was available
+                return user, "AVAILABLE"
+            if r.status_code == 429:
+                return user, "RATE_LIMIT"
+            if r.status_code == 400:
+                try: body = r.json()
+                except: return user, "CONN_ERR"
+                result = _dc_parse_errors(body)
+                if result == "CAPTCHA":
+                    # Captcha = IP flagged; rotate proxy, retry once
+                    return user, "RATE_LIMIT"
+                if result == "UNKNOWN":
+                    # 400 with no recognisable error shape — don't guess
+                    return user, f"HTTP_400"
+                return user, result
+            return user, f"HTTP_{r.status_code}"
+        except Exception as e:
+            s = str(e).lower()
+            if "timeout" in s: return user, "TIMEOUT"
+            if "proxy"   in s: return user, "PROXY_ERR"
+            return user, "CONN_ERR"
 
-async def _dc_run(users,rotator,mode,conc,sfile,token):
-    sem=asyncio.Semaphore(conc)
-    stats={"checked":0,"available":0,"taken":0,"errors":0,"rl":0}
-    total=len(users); done=0
+async def _dc_run(users, rotator, mode, conc, sfile, token):
+    sem   = asyncio.Semaphore(conc)
+    stats = {"checked":0,"available":0,"taken":0,"errors":0,"rl":0}
+    total = len(users); done = 0
     async with AsyncSession() as session:
-        proxy_map={}; futures=[]
+        proxy_map = {}; futures = []
         for u in users:
             if _dc_stop.is_set(): break
-            px=rotator.pick(mode) if rotator else None
-            pd=rotator.as_dict(px) if rotator and px else None
-            fut=asyncio.ensure_future(_dc_one(session,u,sem,pd,token))
-            proxy_map[fut]=px; futures.append(fut)
+            px = rotator.pick(mode) if rotator else None
+            pd = rotator.as_dict(px) if rotator and px else None
+            fut = asyncio.ensure_future(_dc_one(session, u, sem, pd, token))
+            proxy_map[fut] = px; futures.append(fut)
         for fut in asyncio.as_completed(futures):
             if _dc_stop.is_set(): fut.cancel(); continue
-            done+=1
-            px=proxy_map.get(fut)
+            done += 1
+            px = proxy_map.get(fut)
             try:
-                user,status=await fut
+                user, status = await fut
             except Exception:
-                stats["errors"]+=1; continue
-            stats["checked"]+=1
-            print_result(done,total,user,status)
+                stats["errors"] += 1; continue
+            stats["checked"] += 1
+            print_result(done, total, user, status)
             if rotator and px:
-                (rotator.fail if status in("RATE_LIMIT","TIMEOUT","CONN_ERR") else rotator.ok)(px)
-            if status=="AVAILABLE":
-                with open(sfile,"a") as f: f.write(user+"\n")
-                send_webhook("Discord",user); stats["available"]+=1
-            elif status=="TAKEN": stats["taken"]+=1
-            elif status=="RATE_LIMIT": stats["rl"]+=1; stats["errors"]+=1
-            else: stats["errors"]+=1
+                bad = status in ("RATE_LIMIT","TIMEOUT","CONN_ERR","PROXY_ERR")
+                (rotator.fail if bad else rotator.ok)(px)
+            if status == "AVAILABLE":
+                with open(sfile,"a") as f: f.write(user + "\n")
+                send_webhook("Discord", user); stats["available"] += 1
+            elif status == "TAKEN":       stats["taken"]  += 1
+            elif status == "RATE_LIMIT":  stats["rl"] += 1; stats["errors"] += 1
+            else:                         stats["errors"]  += 1
     if stats["rl"]:
-        print(f"{Fore.YELLOW}\n    [!]  {stats['rl']} rate limits hit — lower concurrency or add proxies")
+        print(f"{Fore.YELLOW}\n    [!] {stats['rl']} rate limits — lower concurrency or rotate proxies faster")
     return stats
 
 def run_discord_checker():
     if not CFFI_OK:
-        print(f"{Fore.RED}    [!] curl_cffi required.  pip install curl_cffi"); ask("Press Enter..."); return
-    clear(); banner(); section("DISCORD USERNAME CHECKER")
-    print(f"{Fore.WHITE}    Uses Discord's unauthed Pomelo API — no token required.")
-    print(f"{Fore.YELLOW}    Tip: a user token enables a second accuracy layer if unauthed fails.\n")
+        print(f"{Fore.RED}    [!] curl_cffi required.  pip install curl_cffi")
+        ask("Press Enter..."); return
+    clear(); banner(); section("DISCORD CHECKER")
 
-    ufile=ask(f"Usernames file  (default: {DC_USER_FILE}): ").strip() or DC_USER_FILE
-    sfile=ask(f"Save results to (default: {DC_SAVE_FILE}): ").strip() or DC_SAVE_FILE
-    users=load_userfile(ufile)
+    ufile = ask(f"Usernames file  [{DC_USER_FILE}]: ").strip() or DC_USER_FILE
+    sfile = ask(f"Save results to [{DC_SAVE_FILE}]: ").strip() or DC_SAVE_FILE
+    users = load_userfile(ufile)
     if not users: ask("Press Enter..."); return
 
-    token=DISCORD_TOKEN
-    _tok_is_placeholder = (not token or token=="YOUR_DISCORD_TOKEN_HERE")
-    if _tok_is_placeholder:
-        print(f"{Fore.CYAN}    Optional: paste your Discord user token for best accuracy.")
-        print(f"{Fore.CYAN}    (DevTools → Network → any request → Authorization header)")
-        inp=ask("Token (or Enter to skip): ").strip()
-        token=inp if inp else None
+    token = DISCORD_TOKEN
+    _placeholder = not token or token == "YOUR_DISCORD_TOKEN_HERE"
+    if _placeholder:
+        print(f"\n{Fore.MAGENTA + Style.DIM}    token optional — unauthed pomelo used if skipped")
+        print(f"{Fore.MAGENTA + Style.DIM}    DevTools → Network → any discord request → Authorization header")
+        inp = ask("Token (Enter to skip): ").strip()
+        token = inp if inp else None
     else:
-        print(f"{Fore.GREEN}    [v] Discord token detected in config.")
-        use_it=ask("Use saved token? (y/n) [default y]: ").strip().lower()
-        if use_it=="n": token=None
+        print(f"\n{Fore.GREEN}    [v] token loaded from config")
+        if ask("Use saved token? (y/n): ").strip().lower() == "n":
+            token = None
 
-    try: conc=int(ask("Concurrent checks (default 3): ").strip() or "3")
-    except: conc=3
+    try: conc = int(ask("Concurrent checks [5]: ").strip() or "5")
+    except: conc = 5
 
-    rotator,mode=setup_proxies("Discord")
-    method="pomelo+token" if (token and token!="YOUR_DISCORD_TOKEN_HERE") else "unauthed API"
-    print(f"\n{Fore.CYAN}    [*] Method  : {method}")
-    print(f"{Fore.CYAN}    [*] Checking {len(users)} usernames on Discord ×{conc}...\n")
+    rotator, mode = setup_proxies("Discord")
+    method = "token pomelo" if token else "unauthed pomelo"
+    print(f"\n{Fore.CYAN}    method  {method}")
+    print(f"{Fore.CYAN}    checking {len(users)} usernames  ×{conc}\n")
 
     _dc_stop.clear()
-    start=time.time()
-    try: stats=asyncio.run(_dc_run(users,rotator,mode,conc,sfile,token))
-    except KeyboardInterrupt: _dc_stop.set(); print(f"\n{Fore.YELLOW}    [!] Stopped."); stats={}
-    print_final(stats,time.time()-start,rotator)
+    start = time.time()
+    try:
+        stats = asyncio.run(_dc_run(users, rotator, mode, conc, sfile, token))
+    except KeyboardInterrupt:
+        _dc_stop.set()
+        print(f"\n{Fore.YELLOW}    [!] stopped.")
+        stats = {}
+    print_final(stats, time.time() - start, rotator)
     ask("\nPress Enter to return...")
 
 # ══════════════════════════════════════════════════════════════
